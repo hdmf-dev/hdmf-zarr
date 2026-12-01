@@ -633,6 +633,15 @@ class ZarrV2IO(ZarrIO):
             _enforce_opened_array_pickle_policy(target_zarr_obj, self.allow_pickle)
         return target_name, target_zarr_obj
 
+    def _resolve_convention_ref(self, holder, ref):
+        """
+        Resolve *ref* as :meth:`ZarrIO._resolve_convention_ref` does, enforcing the pickle trust policy on the target.
+        """
+        target_name, target_zarr_obj = super()._resolve_convention_ref(holder, ref)
+        if isinstance(target_zarr_obj, zarr.Array):
+            _enforce_opened_array_pickle_policy(target_zarr_obj, self.allow_pickle)
+        return target_name, target_zarr_obj
+
     # ----- group iteration with v2 chunk fallback -----
 
     def _iter_children(self, zarr_obj):

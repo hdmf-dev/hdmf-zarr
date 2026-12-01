@@ -145,10 +145,15 @@ added on any Group or Dataset in the file.
     ============================  ======================================================================================
     Reserved Attribute Name       Usage
     ============================  ======================================================================================
-    ``_LINKS``                    Attribute on Groups used to store links. See :ref:`sec-zarr-storage-links`.
-    ``_DTYPE``                    Attribute on Datasets used to specify the data type. Set to
-                                  ``"object_reference"`` for reference datasets. See :ref:`sec-zarr-storage-references`.
-    ``_REFERENCE_FIELDS``         Attribute on compound Datasets listing field names that contain object references.
+    ``links_references``          Attribute on Groups holding links, and on Datasets holding object references. See
+                                  :ref:`sec-zarr-storage-links-references-convention`.
+    ``zarr_conventions``          Attribute on Groups and Datasets registering the Zarr conventions they use. See
+                                  :ref:`sec-zarr-storage-links-references-convention`.
+    ``_DTYPE``                    Attribute on Datasets used to specify the data type.
+    ``_LINKS``                    Attribute on Groups used to store links in the hdmf-zarr 0.14 layout, which is read
+                                  but no longer written. See :ref:`sec-zarr-storage-links`.
+    ``_REFERENCE_FIELDS``         Attribute on compound Datasets listing field names that contain object references
+                                  in the hdmf-zarr 0.14 layout, which is read but no longer written.
     ============================  ======================================================================================
 
 .. note::
@@ -171,6 +176,12 @@ In addition, the following reserved attributes are added to the root Group of th
 
 Links
 -----
+
+.. note::
+
+    This section and :ref:`sec-zarr-storage-references` describe the layout that hdmf-zarr 0.14 writes.
+    :py:class:`~hdmf_zarr.backend.ZarrIO` still reads it, but writes links and object references with the
+    Links and Object References convention instead. See :ref:`sec-zarr-storage-links-references-convention`.
 
 Similar to soft links in a file system, a link is an object in a Group that links to another Group or Dataset,
 either within the same Zarr file or another external Zarr file. Links and reference are not natively supported by
@@ -271,14 +282,15 @@ For example in NWB, the attribute ``ElectricalSeries.electrodes.table`` would be
 
 .. _sec-zarr-storage-links-references-convention:
 
-Proposed: Links and Object References convention
-------------------------------------------------
+Links and Object References Convention
+--------------------------------------
 
 .. note::
 
-    This section is a proposal under discussion in
-    `hdmf-zarr#410 <https://github.com/hdmf-dev/hdmf-zarr/issues/410>`_. Nothing in it is implemented yet.
-    :py:class:`~hdmf_zarr.backend.ZarrIO` reads and writes only the layout described above.
+    This section was proposed in `hdmf-zarr#410 <https://github.com/hdmf-dev/hdmf-zarr/issues/410>`_.
+    :py:class:`~hdmf_zarr.backend.ZarrIO` now writes links and object references with the convention, and reads
+    both the convention and the hdmf-zarr 0.14 layout described above. See
+    :ref:`sec-zarr-storage-links-references-convention-zarrio` for the details.
 
 The draft `Links and Object References <https://github.com/hdmf-dev/zarr-links-references>`_ Zarr convention
 stores the same information as the reserved attributes above, in a form other Zarr tools share. It builds on the
@@ -313,12 +325,33 @@ The main differences are:
 * A target in another store has a ``uri`` in place of ``source``.
 * A Group or Dataset that uses the convention registers it in its ``zarr_conventions`` attribute.
 
-The proposal has three steps, and we could stop after any of them:
+The proposal had three steps: read both layouts, write the convention behind an option, and then write the
+convention by default. :py:class:`~hdmf_zarr.backend.ZarrIO` takes all three at once and has no option to write
+the 0.14 layout. hdmf-zarr 0.14 cannot read the links and references of files written this way, so the release
+that includes this change needs a version bump and a migration note.
 
-1. Read both layouts. Nothing changes for existing files or for older readers.
-2. Write the convention behind an option of :py:class:`~hdmf_zarr.backend.ZarrIO`.
-3. Write the convention by default. Files written this way could not be read by hdmf-zarr 0.14, so this step
-   would need a version bump and a migration note.
+.. _sec-zarr-storage-links-references-convention-zarrio:
+
+How ZarrIO Reads and Writes the Convention
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:py:class:`~hdmf_zarr.backend.ZarrIO` reads links and references in either layout, on any Group or Dataset, so a
+Group may hold links in both ``_LINKS`` and ``links_references``. The ``links_references`` attribute and ``ref``
+objects in attributes are read only when the node registers the convention in ``zarr_conventions``. A registration
+matches by its ``uuid``, so the registration VirtualiZarr writes, which points to another copy of the
+specification, is the same convention. On a node that does not register the convention, these are ordinary
+attributes. An empty string in a reference Dataset is a null reference and is read as ``None``. A link whose
+target does not exist is skipped with a warning, as the convention asks. A reference whose target does not exist
+raises an error, as it does in the 0.14 layout.
+
+:py:meth:`~hdmf_zarr.backend.ZarrIO.write` and :py:meth:`~hdmf_zarr.backend.ZarrIO.export` always write the
+convention, so exporting an HDF5 file or a Zarr file in the 0.14 layout converts its links and references to the
+convention. Each Group or Dataset that holds a link or reference registers the
+conventions it uses, and the root registers both whenever any node uses them. A link to another store has a
+``uri`` that is the same relative path the 0.14 layout writes in ``source``, for example ``"../file1.zarr"``. It is
+resolved against the location of the store that holds the link, taken as a directory, so the two stores can be
+moved together. ``ZarrIO`` also reads absolute ``file://``, ``s3://`` and ``https://`` URIs, which is what
+VirtualiZarr writes. The ``.specloc`` attribute is not a link or reference in the HDMF sense and is unchanged.
 
 
 .. _sec-zarr-storage-dtypes:
