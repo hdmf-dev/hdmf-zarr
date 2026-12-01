@@ -17,6 +17,8 @@ from hdmf.query import HDMFDataset, ReferenceResolver, ContainerResolver, Builde
 from hdmf.spec import DtypeSpec, RefSpec
 from hdmf.utils import docval, popargs, get_docval
 
+from .links_references import reference_base, relative_path
+
 
 def is_reference_dtype(dtype):
     """
@@ -93,7 +95,28 @@ class DatasetOfReferences(ZarrDataset, ReferenceResolver, metaclass=ABCMeta):
             self.__inverted = cls(**kwargs)
         return self.__inverted
 
+    @property
+    def _reference_base(self):
+        """
+        The path that the stored references are relative to, which is the path of the array under the
+        Links and Object References convention, or None for the absolute paths of the hdmf-zarr 0.14 layout
+        """
+        try:
+            return self.__reference_base
+        except AttributeError:
+            self.__reference_base = reference_base(self.dataset)
+            return self.__reference_base
+
     def _get_ref(self, ref):
+        base = self._reference_base
+        if base is not None:
+            # Links and Object References convention: a path relative to the array, or "" for a null reference
+            if isinstance(ref, bytes):
+                ref = ref.decode("utf-8")
+            if ref is None or ref == "":
+                return None
+            name, zarr_obj = self.io._resolve_convention_ref(self.dataset, {"node": str(ref)})
+            return self.get_object(zarr_obj)
         # References are stored as plain path strings; JSON strings are accepted for files
         # written by pre-release versions of the zarr v3 backend
         if isinstance(ref, str):
@@ -132,8 +155,10 @@ class DatasetOfReferences(ZarrDataset, ReferenceResolver, metaclass=ABCMeta):
 
         # Create ZarrReference
         ref = self.io._create_ref(builder)
-        # Store the reference as a plain target path string (see storage.rst, "Storing object references in Datasets")
-        append_data(self.dataset, ref["path"])
+        # Store the reference as a plain target path string (see storage.rst, "Storing object references in Datasets"),
+        # relative to the array under the Links and Object References convention
+        base = self._reference_base
+        append_data(self.dataset, ref["path"] if base is None else relative_path(ref["path"], base))
 
 
 class BuilderResolverMixin(BuilderResolver):  # refactor to backend/utils.py

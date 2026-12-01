@@ -271,14 +271,16 @@ For example in NWB, the attribute ``ElectricalSeries.electrodes.table`` would be
 
 .. _sec-zarr-storage-links-references-convention:
 
-Proposed: Links and Object References convention
-------------------------------------------------
+Links and Object References Convention
+--------------------------------------
 
 .. note::
 
     This section is a proposal under discussion in
-    `hdmf-zarr#410 <https://github.com/hdmf-dev/hdmf-zarr/issues/410>`_. Nothing in it is implemented yet.
-    :py:class:`~hdmf_zarr.backend.ZarrIO` reads and writes only the layout described above.
+    `hdmf-zarr#410 <https://github.com/hdmf-dev/hdmf-zarr/issues/410>`_. Steps 1 and 2 below are implemented:
+    :py:class:`~hdmf_zarr.backend.ZarrIO` reads both layouts, and writes the convention when it is created with
+    ``links_references_convention=True``. By default it still writes the layout described above. See
+    :ref:`sec-zarr-storage-links-references-convention-zarrio` for the details.
 
 The draft `Links and Object References <https://github.com/hdmf-dev/zarr-links-references>`_ Zarr convention
 stores the same information as the reserved attributes above, in a form other Zarr tools share. It builds on the
@@ -319,6 +321,37 @@ The proposal has three steps, and we could stop after any of them:
 2. Write the convention behind an option of :py:class:`~hdmf_zarr.backend.ZarrIO`.
 3. Write the convention by default. Files written this way could not be read by hdmf-zarr 0.14, so this step
    would need a version bump and a migration note.
+
+.. _sec-zarr-storage-links-references-convention-zarrio:
+
+How ZarrIO Reads and Writes the Convention
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:py:class:`~hdmf_zarr.backend.ZarrIO` reads links and references in either layout, on any Group or Dataset, so a
+Group may hold links in both ``_LINKS`` and ``links_references``. The ``links_references`` attribute and ``ref``
+objects in attributes are read only when the node registers the convention in ``zarr_conventions``. A registration
+matches by its ``uuid``, so the registration VirtualiZarr writes, which points to another copy of the
+specification, is the same convention. On a node that does not register the convention, these are ordinary
+attributes. An empty string in a reference Dataset is a null reference and is read as ``None``. A link whose
+target does not exist is skipped with a warning, as the convention asks. A reference whose target does not exist
+raises an error, as it does in the 0.14 layout.
+
+To write the convention, pass ``links_references_convention=True``:
+
+.. code-block:: python
+
+    from hdmf_zarr import NWBZarrIO
+
+    with NWBZarrIO("file.nwb.zarr", mode="w", links_references_convention=True) as io:
+        io.write(nwbfile)
+
+The option also applies to :py:meth:`~hdmf_zarr.backend.ZarrIO.export`, so an HDF5 file or a Zarr file in the
+0.14 layout can be exported to the convention. Each Group or Dataset that holds a link or reference registers the
+conventions it uses, and the root registers both whenever any node uses them. A link to another store has a
+``uri`` that is the same relative path the 0.14 layout writes in ``source``, for example ``"../file1.zarr"``. It is
+resolved against the location of the store that holds the link, taken as a directory, so the two stores can be
+moved together. ``ZarrIO`` also reads absolute ``file://``, ``s3://`` and ``https://`` URIs, which is what
+VirtualiZarr writes. The ``.specloc`` attribute is not a link or reference in the HDMF sense and is unchanged.
 
 
 .. _sec-zarr-storage-dtypes:

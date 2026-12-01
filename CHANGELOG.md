@@ -2,6 +2,9 @@
 
 ## Upcoming
 
+### Added
+- `ZarrIO` reads links and object references stored with the [Links and Object References Zarr convention](https://github.com/hdmf-dev/zarr-links-references), which VirtualiZarr writes for virtual copies of HDF5 files, as well as the hdmf-zarr 0.14 layout. `ZarrIO` and `NWBZarrIO` write the convention when created with `links_references_convention=True`. The default layout is unchanged. @bendichter
+
 ### Fixed
 - Fixed `ZarrV2IO` not reading pickled datasets with `allow_pickle=True` on numcodecs 0.15.2, 0.16.6 and 0.17.1. @h-mayorquin [#414](https://github.com/hdmf-dev/hdmf-zarr/pull/414)
 

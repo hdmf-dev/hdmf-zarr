@@ -31,6 +31,20 @@ from .utils import (
     get_store_path,
 )
 from .zarr_utils import BuilderZarrReferenceDataset, BuilderZarrTableDataset, is_reference_dtype
+from .links_references import (
+    CONVENTIONS_ATTR,
+    LINKS_REFERENCES_ATTR,
+    LINKS_REFERENCES_CONVENTION,
+    REF_CONVENTION,
+    add_conventions,
+    declares,
+    get_links_references,
+    get_ref_object,
+    relative_path,
+    resolve_path,
+    resolve_uri,
+    source_to_uri,
+)
 
 # HDMF imports
 from hdmf.backends.io import HDMFIO
@@ -44,7 +58,6 @@ from hdmf.query import HDMFDataset
 from hdmf.container import Container
 
 from pathlib import Path
-
 
 # Module variables
 ROOT_NAME = "root"
@@ -231,15 +244,27 @@ class ZarrIO(HDMFIO):
             ),
             "default": False,
         },
+        {
+            "name": "links_references_convention",
+            "type": bool,
+            "doc": (
+                "write links and object references with the Links and Object References convention "
+                "(see :ref:`sec-zarr-storage-links-references-convention`) instead of the hdmf-zarr 0.14 layout "
+                "(see :ref:`sec-zarr-storage-links` and :ref:`sec-zarr-storage-references`). Files in either "
+                "layout are read regardless of this setting."
+            ),
+            "default": False,
+        },
     )
     def __init__(self, **kwargs):
         self.logger = logging.getLogger("%s.%s" % (self.__class__.__module__, self.__class__.__qualname__))
-        path, manager, mode, storage_options, force_overwrite = popargs(
+        path, manager, mode, storage_options, force_overwrite, links_references_convention = popargs(
             "path",
             "manager",
             "mode",
             "storage_options",
             "force_overwrite",
+            "links_references_convention",
             kwargs,
         )
         if manager is None:
@@ -262,6 +287,11 @@ class ZarrIO(HDMFIO):
         self.__path = path
         self.__file = None
         self.__storage_options = storage_options
+        self.__links_references_convention = links_references_convention
+        # Whether the builder being written used the Links and Object References convention on any node
+        self.__links_references_used = False
+        # Location (local path or URL) used to open each store reached through a ``uri``, by store path
+        self.__store_locations = dict()
         self.__built = dict()
         self._written_builders = WriteStatusTracker()  # track which builders were written (or read) by this IO object
         self.__dci_queue = None  # Will be initialized on call to io.write
@@ -285,6 +315,14 @@ class ZarrIO(HDMFIO):
     def path(self):
         """The path to the Zarr file as set by the user"""
         return self.__path
+
+    @property
+    def links_references_convention(self):
+        """
+        Whether links and object references are written with the Links and Object References convention.
+        See :ref:`sec-zarr-storage-links-references-convention`.
+        """
+        return self.__links_references_convention
 
     @property
     def abspath(self):
@@ -729,6 +767,7 @@ class ZarrIO(HDMFIO):
         f_builder, link_data, exhaust_dci, export_source, consolidate_metadata = getargs(
             "builder", "link_data", "exhaust_dci", "export_source", "consolidate_metadata", kwargs
         )
+        self.__links_references_used = False
         for name, gbldr in f_builder.groups.items():
             self.write_group(
                 parent=self.__file,
@@ -746,6 +785,9 @@ class ZarrIO(HDMFIO):
                 export_source=export_source,
             )
         self.write_attributes(self.__file, f_builder.attributes)  # the same as set_attributes in HDMF
+        if self.__links_references_used:
+            # The root registers both conventions whenever any node in the hierarchy uses them
+            self.__register_conventions(self.__file, LINKS_REFERENCES_CONVENTION, REF_CONVENTION)
         self.__dci_queue.exhaust_queue()  # Write any remaining DataChunkIterators that have been queued
         self._written_builders.set_written(f_builder)
         self.logger.debug(
@@ -921,8 +963,13 @@ class ZarrIO(HDMFIO):
             # Case 2: References
             elif isinstance(value, (Builder, ReferenceBuilder)):
                 refs = self._create_ref(value, ref_link_source=self.path)
-                tmp = {"_REFERENCE": dict(refs)}
-                obj.attrs[key] = tmp
+                if self.__links_references_convention:
+                    # A ``ref`` object whose node is relative to the Group or Array holding the attribute
+                    obj.attrs[key] = {"ref": {"node": relative_path(refs["path"], obj.name)}}
+                    self.__register_conventions(obj, REF_CONVENTION)
+                else:
+                    tmp = {"_REFERENCE": dict(refs)}
+                    obj.attrs[key] = tmp
             # Case 3: Scalar attributes
             else:
                 # Attempt to write the attribute
@@ -1050,6 +1097,76 @@ class ZarrIO(HDMFIO):
         # Return the create path
         return target_name, target_zarr_obj
 
+    def _resolve_convention_ref(self, holder, ref):
+        """
+        Get the object that a ``ref`` object of the Links and Object References convention points to.
+
+        See :ref:`sec-zarr-storage-links-references-convention`. Without a ``uri``, the ``node`` of the ``ref``
+        object is a path relative to *holder* in the store that holds it. With a ``uri``, the target is in the
+        store at that URI and ``node`` is its path from the root of that store. A relative ``uri`` is resolved
+        against the location of the store that holds the link.
+
+        :param holder: The Zarr Group or Array that holds the link or reference
+        :param ref: The ``ref`` object, a dict with a ``node`` key and an optional ``uri`` key
+        :return: 1) name of the target object
+                 2) the target zarr object
+        :raises ValueError: If the target cannot be found
+        """
+        node = ref.get("node") if isinstance(ref, dict) else None
+        if not isinstance(node, str):
+            raise ValueError("The ref object %s has no 'node' path" % str(ref))
+        uri = ref.get("uri")
+        holder_store = get_store_path(holder.store)
+        if uri is None:
+            path = resolve_path(holder.name, node)
+            location = self.__store_location(holder_store)
+            root = self.__open_store_root(holder_store, holder.store)
+        else:
+            path = resolve_path("/", node)
+            location = resolve_uri(str(uri), self.__store_location(holder_store))
+            try:
+                root = self._open_file_consolidated(
+                    store=location,
+                    mode="r",
+                    storage_options=self.__storage_options if "://" in location else None,
+                )
+            except Exception as e:
+                raise ValueError("Could not open the Zarr store %s" % location) from e
+            self.__store_locations.setdefault(get_store_path(root.store), location)
+        target_name = ROOT_NAME if path == "/" else posixpath.basename(path)
+        target_zarr_obj = root
+        if path != "/":
+            try:
+                target_zarr_obj = root[path.lstrip("/")]
+            except Exception as e:
+                raise ValueError("Found bad link to object %s in file %s" % (path, location)) from e
+        return target_name, target_zarr_obj
+
+    def __store_location(self, store_path):
+        """Get the local path or URL of the store identified by *store_path*, for resolving a relative ``uri``"""
+        if self.__file is not None and store_path == get_store_path(self.__file.store):
+            return self.__path if isinstance(self.__path, str) else self.source
+        return self.__store_locations.get(store_path, store_path)
+
+    def __open_store_root(self, store_path, store):
+        """Get the root Group of the store identified by *store_path*"""
+        if self.__file is not None and store_path == get_store_path(self.__file.store):
+            return self.__file
+        location = self.__store_locations.get(store_path)
+        if location is not None:
+            return self._open_file_consolidated(
+                store=location,
+                mode="r",
+                storage_options=self.__storage_options if "://" in location else None,
+            )
+        return zarr.open_group(store=store, mode="r")
+
+    def __read_target(self, target_name, target_zarr_obj):
+        """Read the builder for the target of a link or reference. Cached builders are reused."""
+        if isinstance(target_zarr_obj, Group):
+            return self.__read_group(target_zarr_obj, target_name)
+        return self.__read_dataset(target_zarr_obj, target_name)
+
     def _create_ref(self, ref_object, ref_link_source=None):
         """
         Create a ZarrReference object that points to the given container.
@@ -1124,13 +1241,75 @@ class ZarrIO(HDMFIO):
         :param link_name: Name of the link
         :type link_name: str
         """
+        if not isinstance(target_source, str):  # a store
+            target_source = get_store_path(target_source)
+        if self.__links_references_convention:
+            if target_source == ".":
+                # A link within the store, relative to the group that holds it
+                ref = {"node": relative_path(target_path, parent.name)}
+            else:
+                # A link to another store, identified by a URI relative to this store
+                ref = {"uri": source_to_uri(target_source), "node": "/" + target_path.lstrip("/")}
+            links_references = dict(parent.attrs.get(LINKS_REFERENCES_ATTR) or {})
+            links = dict(links_references.get("links") or {})
+            links[link_name] = {"ref": ref}
+            links_references["links"] = links
+            parent.attrs[LINKS_REFERENCES_ATTR] = links_references
+            self.__register_conventions(parent, LINKS_REFERENCES_CONVENTION, REF_CONVENTION)
+            return
         if "_LINKS" not in parent.attrs:
             parent.attrs["_LINKS"] = []
         links = list(parent.attrs["_LINKS"])
-        if not isinstance(target_source, str):  # a store
-            target_source = get_store_path(target_source)
         links.append({"source": target_source, "path": target_path, "name": link_name})
         parent.attrs["_LINKS"] = links
+
+    def __register_conventions(self, obj, *conventions):
+        """Register *conventions* in the ``zarr_conventions`` attribute of a Zarr Group or Array"""
+        registered = obj.attrs.get(CONVENTIONS_ATTR)
+        updated = add_conventions(registered, *conventions)
+        if updated != list(registered or []):
+            obj.attrs[CONVENTIONS_ATTR] = updated
+        self.__links_references_used = True
+
+    def __mark_reference_array(self, dset, ref_field_names=None):
+        """
+        Mark *dset* as an array of object references.
+
+        :param ref_field_names: The names of the reference fields of a compound array, or None for an array
+                                whose elements are all references
+        """
+        if self.__links_references_convention:
+            references = True if ref_field_names is None else list(ref_field_names)
+            dset.attrs[LINKS_REFERENCES_ATTR] = {"references": references}
+            self.__register_conventions(dset, LINKS_REFERENCES_CONVENTION)
+        elif ref_field_names is None:
+            dset.attrs["_DTYPE"] = REFERENCE_DTYPE_ATTR_VALUE
+        else:
+            dset.attrs["_REFERENCE_FIELDS"] = list(ref_field_names)
+
+    def __stored_reference(self, ref, dset_path):
+        """
+        Get the string that stores the reference *ref* in the array at *dset_path*.
+
+        The hdmf-zarr 0.14 layout stores the absolute path of the target. The Links and Object References
+        convention stores the path of the target relative to the array, and an empty string for a null reference.
+        """
+        if not self.__links_references_convention:
+            return ref["path"]
+        if ref is None:
+            return ""
+        return relative_path(ref["path"], dset_path)
+
+    def __create_refs(self, items):
+        """Create a ZarrReference for each item of a reference array. A None item is a null reference."""
+        return [
+            (
+                None
+                if item is None and self.__links_references_convention
+                else self._create_ref(item, ref_link_source=self.path)
+            )
+            for item in items
+        ]
 
     @docval(
         {"name": "parent", "type": Group, "doc": "the parent Zarr object"},
@@ -1413,14 +1592,15 @@ class ZarrIO(HDMFIO):
                 ref_data = [self._create_ref(data[i], ref_link_source=self.path) for i in range(len(data))]
                 shape = (len(data),)
                 # Store references as plain path strings
-                json_refs = [r["path"] for r in ref_data]
+                dset_path = posixpath.join(parent.name, name)
+                json_refs = [self.__stored_reference(r, dset_path) for r in ref_data]
                 dset = parent.require_array(
                     name,
                     shape=shape,
                     dtype=np.dtypes.StringDType(),
                     **options["io_settings"],
                 )
-                dset.attrs["_DTYPE"] = REFERENCE_DTYPE_ATTR_VALUE
+                self.__mark_reference_array(dset)
                 for i, jr in enumerate(json_refs):
                     dset[i] = jr
                 self._written_builders.set_written(builder)  # record that the builder has been written
@@ -1445,13 +1625,14 @@ class ZarrIO(HDMFIO):
                         "Zero-dimensional compound dataset with a reference field is not supported: " + str(name)
                     )
                 self._written_builders.set_written(builder)  # record that the builder has been written
+                dset_path = posixpath.join(parent.name, name)
 
                 # gather items to write
                 new_items = []
                 for j, item in enumerate(data):
                     new_item = list(item)
                     for i in refs:
-                        new_item[i] = self._create_ref(item[i], ref_link_source=self.path)
+                        new_item[i] = self.__create_refs([item[i]])[0]
                     new_items.append(tuple(new_item))
 
                 # Create dtype for storage - in zarr v3 we use str for object fields
@@ -1493,7 +1674,7 @@ class ZarrIO(HDMFIO):
                             val = arr[field_name][idx]
                             if is_ref_field and isinstance(val, dict):
                                 # Store reference as plain path string
-                                str_vals.append(val.get("path", ""))
+                                str_vals.append(self.__stored_reference(val, dset_path))
                             elif isinstance(val, dict):
                                 str_vals.append(json.dumps(val))
                             else:
@@ -1530,7 +1711,7 @@ class ZarrIO(HDMFIO):
                 )
                 _check_compound_string_widths(dset, dtype_v3)
                 # Mark which fields contain references
-                dset.attrs["_REFERENCE_FIELDS"] = ref_field_names
+                self.__mark_reference_array(dset, ref_field_names)
                 dset[...] = new_arr
             elif get_data_shape(data) == ():
                 dset = self.__scalar_fill__(parent, name, data, options)
@@ -1541,12 +1722,13 @@ class ZarrIO(HDMFIO):
         elif is_reference_dtype(options["dtype"]):
             # Note: ref_link_source is set to self.path because we do not do external references
             # We only support external links.
+            dset_path = posixpath.join(parent.name, name)
             if isinstance(data, ReferenceBuilder):
                 shape = ()
                 refs = self._create_ref(data, ref_link_source=self.path)
             else:
                 shape = (len(data),)
-                refs = [self._create_ref(item, ref_link_source=self.path) for item in data]
+                refs = self.__create_refs(data)
 
             # Store references as plain path strings
             dset = parent.require_array(
@@ -1556,12 +1738,12 @@ class ZarrIO(HDMFIO):
                 **options["io_settings"],
             )
             self._written_builders.set_written(builder)  # record that the builder has been written
-            dset.attrs["_DTYPE"] = REFERENCE_DTYPE_ATTR_VALUE
+            self.__mark_reference_array(dset)
             if self._is_collection(refs) and not isinstance(refs, dict):
                 for i, r in enumerate(refs):
-                    dset[i] = r["path"]
+                    dset[i] = self.__stored_reference(r, dset_path)
             else:
-                dset[()] = refs["path"]
+                dset[()] = self.__stored_reference(refs, dset_path)
         # write a 'regular' dataset without DatasetIO info
         else:
             if isinstance(data, (str, bytes)):
@@ -1714,6 +1896,7 @@ class ZarrIO(HDMFIO):
         "zarr_dtype",
         "zarr_link",  # backward compat with old convention
         SPEC_LOC_ATTR,
+        CONVENTIONS_ATTR,
     )
 
     @staticmethod
@@ -2050,6 +2233,9 @@ class ZarrIO(HDMFIO):
     def __read_links(self, zarr_obj, parent):
         """
         Read the links associated with a zarr group
+
+        Links are read from the ``_LINKS`` attribute of the hdmf-zarr 0.14 layout and from the ``links`` of the
+        Links and Object References convention. A group may hold links in both.
         """
         # read links — check new attribute name first, then fall back to old name
         if "_LINKS" in zarr_obj.attrs:
@@ -2064,14 +2250,33 @@ class ZarrIO(HDMFIO):
                 link_name = link["name"]
                 target_name, target_zarr_obj = self.resolve_ref(link)
                 # NOTE: __read_group and __read_dataset return the cached builders if the target has already been built
-                if isinstance(target_zarr_obj, Group):
-                    builder = self.__read_group(target_zarr_obj, target_name)
-                else:
-                    builder = self.__read_dataset(target_zarr_obj, target_name)
-                link_builder = LinkBuilder(builder=builder, name=link_name, source=self.source)
-                link_builder.location = os.path.join(parent.location, parent.name)
-                self._written_builders.set_written(link_builder)  # record that the builder has been written
-                parent.set_link(link_builder)
+                builder = self.__read_target(target_name, target_zarr_obj)
+                self.__set_link_builder(parent, link_name, builder)
+
+        links_references = get_links_references(zarr_obj.attrs)
+        convention_links = links_references.get("links") if links_references is not None else None
+        if isinstance(convention_links, dict):
+            for link_name, link in convention_links.items():
+                try:
+                    target_name, target_zarr_obj = self._resolve_convention_ref(
+                        zarr_obj, link.get("ref") if isinstance(link, dict) else None
+                    )
+                except ValueError as e:
+                    # The convention asks readers to treat a link whose target does not exist as absent
+                    warnings.warn(
+                        "Ignoring link '%s' in group '%s' of '%s' because its target cannot be found: %s"
+                        % (link_name, zarr_obj.name, self.source, e)
+                    )
+                    continue
+                builder = self.__read_target(target_name, target_zarr_obj)
+                self.__set_link_builder(parent, link_name, builder)
+
+    def __set_link_builder(self, parent, link_name, builder):
+        """Add a LinkBuilder named *link_name* that points to *builder* to the GroupBuilder *parent*"""
+        link_builder = LinkBuilder(builder=builder, name=link_name, source=self.source)
+        link_builder.location = os.path.join(parent.location, parent.name)
+        self._written_builders.set_written(link_builder)  # record that the builder has been written
+        parent.set_link(link_builder)
 
     def __read_dataset(self, zarr_obj, name):
         ret = self.__get_built(zarr_obj)
@@ -2081,6 +2286,12 @@ class ZarrIO(HDMFIO):
         # Resolve dtype from new unified convention attributes, with backward compat for old names
         dtype_attr = zarr_obj.attrs.get("_DTYPE", None)
         ref_fields = zarr_obj.attrs.get("_REFERENCE_FIELDS", None)
+        # Under the Links and Object References convention, `references` is True for an array of references
+        # and lists the reference fields of a compound array
+        links_references = get_links_references(zarr_obj.attrs)
+        convention_refs = links_references.get("references") if links_references is not None else None
+        if isinstance(convention_refs, list):
+            ref_fields = convention_refs
 
         compound_dtype = None
         if hasattr(zarr_obj, "dtype") and hasattr(zarr_obj.dtype, "names") and zarr_obj.dtype.names is not None:
@@ -2095,6 +2306,8 @@ class ZarrIO(HDMFIO):
 
         if compound_dtype is not None:
             zarr_dtype = compound_dtype
+        elif convention_refs is True:
+            zarr_dtype = DatasetBuilder.OBJECT_REF_TYPE
         elif dtype_attr is not None:
             zarr_dtype = DatasetBuilder.OBJECT_REF_TYPE if dtype_attr == REFERENCE_DTYPE_ATTR_VALUE else dtype_attr
         elif "zarr_dtype" in zarr_obj.attrs:
@@ -2132,12 +2345,20 @@ class ZarrIO(HDMFIO):
         # Read scalar dataset, which is stored as a zero-dimensional array
         if zarr_obj.ndim == 0:
             if is_reference_dtype(dtype):
-                target_name, target_zarr_obj = self.resolve_ref(zarr_obj[()])
-                if isinstance(target_zarr_obj, Group):
-                    target_builder = self.__read_group(target_zarr_obj, target_name)
+                if convention_refs is True:
+                    # A path relative to this array, or an empty string for a null reference
+                    node = zarr_obj[()]
+                    if isinstance(node, np.ndarray):
+                        node = node[()]
+                    node = str(node)
+                    if node == "":
+                        data = None
+                    else:
+                        target = self.__read_target(*self._resolve_convention_ref(zarr_obj, {"node": node}))
+                        data = ReferenceBuilder(target)
                 else:
-                    target_builder = self.__read_dataset(target_zarr_obj, target_name)
-                data = ReferenceBuilder(target_builder)
+                    target_name, target_zarr_obj = self.resolve_ref(zarr_obj[()])
+                    data = ReferenceBuilder(self.__read_target(target_name, target_zarr_obj))
             elif isinstance(dtype, list):
                 if any(is_reference_dtype(dts["dtype"]) for dts in dtype):
                     raise NotImplementedError(
@@ -2174,27 +2395,27 @@ class ZarrIO(HDMFIO):
 
     def __read_attrs(self, zarr_obj):
         ret = dict()
-        for k in zarr_obj.attrs.keys():
-            if k not in self.__reserve_attribute:
-                v = zarr_obj.attrs[k]
-                # New convention: references wrapped with _REFERENCE key
-                if isinstance(v, dict) and "_REFERENCE" in v:
-                    ref_data = v["_REFERENCE"]
-                    target_name, target_zarr_obj = self.resolve_ref(ref_data)
-                    if isinstance(target_zarr_obj, Group):
-                        ret[k] = self.__read_group(target_zarr_obj, target_name)
-                    else:
-                        ret[k] = self.__read_dataset(target_zarr_obj, target_name)
-                # Zarr v2 convention (hdmf-zarr < 0.14): reference wrapped in zarr_dtype dict
-                elif isinstance(v, dict) and "zarr_dtype" in v:
-                    if v["zarr_dtype"] == "object":
-                        target_name, target_zarr_obj = self.resolve_ref(v["value"])
-                        if isinstance(target_zarr_obj, Group):
-                            ret[k] = self.__read_group(target_zarr_obj, target_name)
-                        else:
-                            ret[k] = self.__read_dataset(target_zarr_obj, target_name)
-                    else:
-                        raise NotImplementedError("Unsupported zarr_dtype for attribute " + str(v))
+        attrs = dict(zarr_obj.attrs)
+        uses_links_references = declares(attrs, LINKS_REFERENCES_CONVENTION)
+        for k, v in attrs.items():
+            if k in self.__reserve_attribute:
+                continue
+            if k == LINKS_REFERENCES_ATTR and uses_links_references:
+                # Links and the reference fields of arrays, read by __read_links and __read_dataset
+                continue
+            ref = get_ref_object(v, attrs)
+            # Links and Object References convention: a ``ref`` object relative to this node
+            if ref is not None:
+                ret[k] = self.__read_target(*self._resolve_convention_ref(zarr_obj, ref))
+            # hdmf-zarr 0.14 layout: references wrapped with _REFERENCE key
+            elif isinstance(v, dict) and "_REFERENCE" in v:
+                ret[k] = self.__read_target(*self.resolve_ref(v["_REFERENCE"]))
+            # Zarr v2 convention (hdmf-zarr < 0.14): reference wrapped in zarr_dtype dict
+            elif isinstance(v, dict) and "zarr_dtype" in v:
+                if v["zarr_dtype"] == "object":
+                    ret[k] = self.__read_target(*self.resolve_ref(v["value"]))
                 else:
-                    ret[k] = v
+                    raise NotImplementedError("Unsupported zarr_dtype for attribute " + str(v))
+            else:
+                ret[k] = v
         return ret
