@@ -226,16 +226,16 @@ class TestNWBZarrIOCompoundReferenceExport(unittest.TestCase):
             with NWBZarrIO(self.export_path, mode="w") as export_io:
                 export_io.export(src_io=read_io)
 
-        # The on-disk form: a structured dtype whose reference field holds plain target paths.
+        # The on-disk form: a structured dtype whose reference field holds target paths relative to the array.
         exported = zarr.open_group(self.export_path, mode="r")["intervals/epochs/timeseries"]
         self.assertEqual(exported.dtype.names, ("idx_start", "count", "timeseries"))
-        self.assertEqual(exported.attrs["_REFERENCE_FIELDS"], ["timeseries"])
+        self.assertEqual(exported.attrs["links_references"], {"references": ["timeseries"]})
         self.assertEqual(exported.shape, (2,))
         rows = exported[:]
         for row in range(2):
             self.assertEqual(int(rows[row]["idx_start"]), row)
             self.assertEqual(int(rows[row]["count"]), 1)
-            self.assertEqual(str(rows[row]["timeseries"]), "/acquisition/ts")
+            self.assertEqual(str(rows[row]["timeseries"]), "../../../acquisition/ts")
 
         # The exported file reads back and each stored path resolves to the TimeSeries it names.
         with NWBZarrIO(self.export_path, mode="r") as io:

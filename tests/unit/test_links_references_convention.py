@@ -3,8 +3,8 @@ Tests for writing and reading links and object references with the Links and Obj
 
 See the section "Links and Object References Convention" in docs/source/storage.rst. The tests check the
 attributes on disk directly, so that a change to the layout is caught even when hdmf-zarr still reads its own
-files, and they read files written by hand in the layout that other writers of the convention (VirtualiZarr)
-produce.
+files. They read files written by hand in the layout that other writers of the convention (VirtualiZarr)
+produce, and files rewritten in the hdmf-zarr 0.14 layout, which ZarrIO still reads but no longer writes.
 """
 
 import os
@@ -88,6 +88,52 @@ def make_bazbucket(num_bazs=3):
     return BazBucket(bazs=bazs, baz_data=baz_data)
 
 
+def rewrite_as_0_14_layout(store_path):
+    """
+    Rewrite the links and references of a file that ZarrIO wrote as hdmf-zarr 0.14 wrote them.
+
+    ZarrIO no longer writes the 0.14 layout, so this is how the tests get files in that layout to read: absolute
+    paths, ``_LINKS``, ``_DTYPE`` and ``_REFERENCE_FIELDS`` on reference arrays, and ``_REFERENCE`` attributes.
+    The files have no null references, which the 0.14 layout cannot store.
+    """
+    root = zarr.open_group(str(store_path), mode="r+", use_consolidated=False)
+    for obj in [root] + [member for _, member in root.members(max_depth=None)]:
+        attrs = dict(obj.attrs)
+        links_references = attrs.pop(LINKS_REFERENCES_ATTR, None)
+        if not declares(attrs, LINKS_REFERENCES_CONVENTION):
+            links_references = None
+        has_ref_convention = declares(attrs, REF_CONVENTION)
+        attrs.pop(CONVENTIONS_ATTR, None)
+        if not (links_references or has_ref_convention):
+            continue
+        for key, value in attrs.items():
+            if has_ref_convention and isinstance(value, dict) and set(value) == {"ref"}:
+                attrs[key] = {"_REFERENCE": {"source": ".", "path": resolve_path(obj.name, value["ref"]["node"])}}
+        links_references = links_references or {}
+        links = []
+        for name, link in links_references.get("links", {}).items():
+            ref = link["ref"]
+            if "uri" in ref:
+                links.append({"source": ref["uri"], "path": ref["node"], "name": name})
+            else:
+                links.append({"source": ".", "path": resolve_path(obj.name, ref["node"]), "name": name})
+        if links:
+            attrs["_LINKS"] = links
+        references = links_references.get("references")
+        if references is True:
+            values = [resolve_path(obj.name, str(v)) for v in np.asarray(obj[...]).ravel()]
+            obj[...] = np.array(values).reshape(obj.shape)
+            attrs["_DTYPE"] = "object_reference"
+        elif references:
+            rows = obj[...]
+            for field in references:
+                rows[field] = [resolve_path(obj.name, str(v)) for v in rows[field]]
+            obj[...] = rows
+            attrs["_REFERENCE_FIELDS"] = list(references)
+        obj.attrs.put(attrs)
+    zarr.consolidate_metadata(str(store_path))
+
+
 ###############################################################################
 # Helpers of the convention
 ###############################################################################
@@ -155,17 +201,11 @@ class TestHelpers:
 ###############################################################################
 class TestWriteConvention:
 
-    def test_option_defaults_to_false(self, tmp_path):
-        assert not ZarrIO(str(tmp_path / "file.zarr"), mode="w").links_references_convention
-        assert ZarrIO(
-            str(tmp_path / "file.zarr"), mode="w", links_references_convention=True
-        ).links_references_convention
-
     def test_soft_link(self, tmp_path):
         path = tmp_path / "file.zarr"
         foofile, foo1 = make_foofile()
         foofile.foo_link = foo1
-        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w", links_references_convention=True) as io:
+        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w") as io:
             io.write(foofile)
 
         attrs = node_attrs(path, "/links")
@@ -187,7 +227,7 @@ class TestWriteConvention:
         path = tmp_path / "file.zarr"
         foofile, foo1 = make_foofile()
         foofile.foo_ref_attr = foo1
-        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w", links_references_convention=True) as io:
+        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w") as io:
             io.write(foofile)
 
         root_attrs = node_attrs(path)
@@ -210,7 +250,7 @@ class TestWriteConvention:
         with ZarrIO(str(path1), manager=manager, mode="r") as read_io:
             read_foofile = read_io.read()
             foofile2 = FooFile(foo_link=read_foofile.buckets["bucket1"].foos["foo1"])
-            with ZarrIO(str(path2), manager=manager, mode="w", links_references_convention=True) as write_io:
+            with ZarrIO(str(path2), manager=manager, mode="w") as write_io:
                 write_io.write(foofile2)
 
         # The link identifies the other store by a URI relative to this store, so the two can be moved together
@@ -243,7 +283,7 @@ class TestWriteConvention:
         with ZarrIO(str(path1), manager=manager, mode="r") as read_io:
             read_foofile = read_io.read()
             foofile2 = FooFile(foofile_data=read_foofile.buckets["bucket1"].foos["foo1"].my_data)
-            with ZarrIO(str(path2), manager=manager, mode="w", links_references_convention=True) as write_io:
+            with ZarrIO(str(path2), manager=manager, mode="w") as write_io:
                 write_io.write(foofile2)
 
         attrs = node_attrs(path2)
@@ -257,7 +297,7 @@ class TestWriteConvention:
     def test_reference_dataset(self, tmp_path):
         path = tmp_path / "file.zarr"
         container = make_bazbucket()
-        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="w", links_references_convention=True) as io:
+        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="w") as io:
             io.write(container)
 
         attrs = node_attrs(path, "/baz_data")
@@ -279,7 +319,7 @@ class TestWriteConvention:
         """Appending to a dataset of references keeps the paths relative to the array"""
         path = tmp_path / "file.zarr"
         container = make_bazbucket(num_bazs=2)
-        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="w", links_references_convention=True) as io:
+        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="w") as io:
             io.write(container)
 
         with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="a") as io:
@@ -316,7 +356,7 @@ class TestWriteConvention:
         tables = GroupBuilder("tables", datasets={"scalar_ref": scalar, "refs": refs, "compound": compound})
         root = GroupBuilder("root", groups={"group": group, "tables": tables})
 
-        writer = ZarrIO(str(path), mode="w", links_references_convention=True)
+        writer = ZarrIO(str(path), mode="w")
         writer.open()
         writer.write_builder(root)
         writer.close()
@@ -364,18 +404,24 @@ class TestWriteConvention:
         """A file without links or references registers no conventions"""
         path = tmp_path / "file.zarr"
         foofile, _ = make_foofile()
-        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w", links_references_convention=True) as io:
+        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w") as io:
             io.write(foofile)
         assert CONVENTIONS_ATTR not in node_attrs(path)
 
-    def test_default_writes_0_14_layout(self, tmp_path):
-        """Without the option, links and references are written as hdmf-zarr 0.14 writes them"""
+
+###############################################################################
+# Reading files in the hdmf-zarr 0.14 layout
+###############################################################################
+class TestRead014Layout:
+
+    def test_link_and_attribute_reference(self, tmp_path):
         path = tmp_path / "file.zarr"
         foofile, foo1 = make_foofile()
         foofile.foo_link = foo1
         foofile.foo_ref_attr = foo1
         with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="w") as io:
             io.write(foofile)
+        rewrite_as_0_14_layout(path)
 
         root_attrs = node_attrs(path)
         assert CONVENTIONS_ATTR not in root_attrs
@@ -384,8 +430,30 @@ class TestWriteConvention:
         assert LINKS_REFERENCES_ATTR not in links_attrs
         assert links_attrs["_LINKS"] == [{"source": ".", "path": FOO1_PATH, "name": "foo_link"}]
 
-    def test_export_zarr_to_zarr(self, tmp_path):
-        """A file in the 0.14 layout is exported to the convention"""
+        with ZarrIO(str(path), manager=get_foo_buildmanager(), mode="r") as io:
+            read_foofile = io.read()
+            read_foo1 = read_foofile.buckets["bucket1"].foos["foo1"]
+            assert read_foofile.foo_link is read_foo1
+            assert read_foofile.foo_ref_attr is read_foo1
+            assert_is_foo1(read_foo1)
+
+    def test_reference_dataset(self, tmp_path):
+        path = tmp_path / "file.zarr"
+        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="w") as io:
+            io.write(make_bazbucket())
+        rewrite_as_0_14_layout(path)
+
+        attrs = node_attrs(path, "/baz_data")
+        assert attrs["_DTYPE"] == "object_reference"
+        assert LINKS_REFERENCES_ATTR not in attrs and CONVENTIONS_ATTR not in attrs
+        assert node_values(path, "/baz_data") == ["/bazs/baz0", "/bazs/baz1", "/bazs/baz2"]
+        with ZarrIO(str(path), manager=get_baz_buildmanager(), mode="r") as io:
+            read_container = io.read()
+            for i in range(3):
+                assert read_container.baz_data.data[i] is read_container.bazs["baz%d" % i]
+
+    def test_export_to_convention(self, tmp_path):
+        """A file in the 0.14 layout is exported with the convention"""
         path1 = tmp_path / "file1.zarr"
         path2 = tmp_path / "file2.zarr"
         foofile, foo1 = make_foofile()
@@ -393,9 +461,10 @@ class TestWriteConvention:
         foofile.foo_ref_attr = foo1
         with ZarrIO(str(path1), manager=get_foo_buildmanager(), mode="w") as io:
             io.write(foofile)
+        rewrite_as_0_14_layout(path1)
 
         with ZarrIO(str(path1), manager=get_foo_buildmanager(), mode="r") as read_io:
-            with ZarrIO(str(path2), mode="w", links_references_convention=True) as export_io:
+            with ZarrIO(str(path2), mode="w") as export_io:
                 export_io.export(src_io=read_io)
 
         assert node_attrs(path2)["foo_ref_attr"] == {"ref": {"node": FOO1_PATH[1:]}}
@@ -563,7 +632,10 @@ class TestNWB:
         for _ in range(3):
             nwbfile.add_electrode(group=group, location="CA1")
         region = nwbfile.create_electrode_table_region([0, 2], "two electrodes")
-        nwbfile.add_acquisition(ElectricalSeries(name="es", data=np.zeros((5, 2)), electrodes=region, rate=10.0))
+        es = ElectricalSeries(name="es", data=np.zeros((5, 2)), electrodes=region, rate=10.0)
+        nwbfile.add_acquisition(es)
+        # The timeseries column of the epochs table is a compound dataset with a reference field
+        nwbfile.add_epoch(0.0, 0.5, timeseries=[es])
         assert pynwb is not None
         return nwbfile
 
@@ -577,6 +649,9 @@ class TestNWB:
         assert node_attrs(path, "/acquisition/es/electrodes")["table"] == {
             "ref": {"node": "../../../general/extracellular_ephys/electrodes"}
         }
+        assert node_attrs(path, "/intervals/epochs/timeseries")[LINKS_REFERENCES_ATTR] == {"references": ["timeseries"]}
+        rows = zarr.open_group(str(path), mode="r", use_consolidated=False)["intervals/epochs/timeseries"][...]
+        assert [str(v) for v in rows["timeseries"]] == ["../../../acquisition/es"]
 
     @staticmethod
     def check_read(path):
@@ -590,13 +665,14 @@ class TestNWB:
             electrodes = read_nwbfile.acquisition["es"].electrodes
             assert electrodes.table is read_nwbfile.electrodes
             np.testing.assert_array_equal(electrodes.data[:], [0, 2])
+            epoch_timeseries = read_nwbfile.epochs["timeseries"][0]
+            assert epoch_timeseries[0].timeseries is read_nwbfile.acquisition["es"]
 
     def test_roundtrip(self, nwbfile, tmp_path):
         from hdmf_zarr import NWBZarrIO
 
         path = tmp_path / "file.nwb.zarr"
-        with NWBZarrIO(str(path), mode="w", links_references_convention=True) as io:
-            assert io.links_references_convention
+        with NWBZarrIO(str(path), mode="w") as io:
             io.write(nwbfile)
         self.check_layout(path)
         self.check_read(path)
@@ -610,7 +686,24 @@ class TestNWB:
         with NWBHDF5IO(str(hdf5_path), mode="w") as io:
             io.write(nwbfile)
         with NWBHDF5IO(str(hdf5_path), mode="r") as hdf5_io:
-            with NWBZarrIO(str(path), mode="w", links_references_convention=True) as io:
+            with NWBZarrIO(str(path), mode="w") as io:
                 io.export(src_io=hdf5_io, write_args={"link_data": False})
         self.check_layout(path)
+        self.check_read(path)
+
+    def test_read_0_14_layout(self, nwbfile, tmp_path):
+        from hdmf_zarr import NWBZarrIO
+
+        path = tmp_path / "file.nwb.zarr"
+        with NWBZarrIO(str(path), mode="w") as io:
+            io.write(nwbfile)
+        rewrite_as_0_14_layout(path)
+
+        assert node_attrs(path, "/general/extracellular_ephys/shank0")["_LINKS"] == [
+            {"source": ".", "path": "/general/devices/probe", "name": "device"}
+        ]
+        group_column = "/general/extracellular_ephys/electrodes/group"
+        assert node_attrs(path, group_column)["_DTYPE"] == "object_reference"
+        assert node_values(path, group_column) == ["/general/extracellular_ephys/shank0"] * 3
+        assert node_attrs(path, "/intervals/epochs/timeseries")["_REFERENCE_FIELDS"] == ["timeseries"]
         self.check_read(path)

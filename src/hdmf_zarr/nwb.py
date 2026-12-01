@@ -64,17 +64,11 @@ class NWBZarrIO(ZarrIO):
         },
     )
     def __init__(self, **kwargs):
-        path, mode, manager, load_namespaces, storage_options, links_references_convention = popargs(
-            "path", "mode", "manager", "load_namespaces", "storage_options", "links_references_convention", kwargs
+        path, mode, manager, load_namespaces, storage_options = popargs(
+            "path", "mode", "manager", "load_namespaces", "storage_options", kwargs
         )
         manager = _build_nwb_manager(type(self), path, mode, manager, load_namespaces, storage_options)
-        super().__init__(
-            path,
-            manager=manager,
-            mode=mode,
-            storage_options=storage_options,
-            links_references_convention=links_references_convention,
-        )
+        super().__init__(path, manager=manager, mode=mode, storage_options=storage_options)
 
     @docval(
         {"name": "src_io", "type": HDMFIO, "doc": "the HDMFIO object for reading the data to export"},
