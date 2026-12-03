@@ -340,10 +340,10 @@ The mappings of data types is as follows
     is reported as ``str_`` in the builder's field descriptor. The stored
     dtype alone cannot recover which of the three types was originally declared.
 
-    Reference fields also use fixed-length Unicode storage and store plain
-    target path strings. The string length is dynamically sized to fit the
-    actual data, with a minimum of
-    :py:attr:`~hdmf_zarr.backend.COMPOUND_DTYPE_MIN_STRING_LENGTH` characters.
+    String and reference field widths are sized to fit the actual data, with a
+    minimum of :py:attr:`~hdmf_zarr.backend.COMPOUND_DTYPE_MIN_STRING_LENGTH`
+    characters. Reference fields store plain target path strings instead of
+    JSON dictionaries.
 
     If a compound dataset contains reference fields, the ``_REFERENCE_FIELDS`` attribute lists
     which field names contain references. For example: ``_REFERENCE_FIELDS = ["electrode", "group"]``.
