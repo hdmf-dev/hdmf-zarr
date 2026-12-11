@@ -6,6 +6,9 @@
 * Read cached specs stored as an array of one string instead of a scalar string. Some HDF5 NWB files cache their specs this way, and a Zarr store made from such a file without rewriting it, e.g., by virtualizing it, keeps the shape. `ZarrSpecReader` now unpacks these, as `H5SpecReader` in HDMF does. @bendichter [#418](https://github.com/hdmf-dev/hdmf-zarr/pull/418)
 - Fixed `ZarrV2IO` not reading pickled datasets with `allow_pickle=True` on numcodecs 0.15.2, 0.16.6 and 0.17.1. @h-mayorquin [#414](https://github.com/hdmf-dev/hdmf-zarr/pull/414)
 
+### Docs
+- Added a proposal to the storage specification for storing links and object references with the [Links and Object References Zarr convention](https://github.com/hdmf-dev/zarr-links-references). Nothing changes in how `ZarrIO` reads or writes. @bendichter [#425](https://github.com/hdmf-dev/hdmf-zarr/pull/425)
+
 ## 0.14.0 (September 22, 2026)
 
 This release marks a major transition for `hdmf-zarr`, updating the core storage format from Zarr v2 to the new Zarr v3 standard. As part of this transition, `hdmf-zarr` has adopted the unified Zarr v3 storage convention developed in collaboration with Zindi and LINDI.
