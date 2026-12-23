@@ -19,6 +19,7 @@ import zarr
 from hdmf.build import DatasetBuilder, GroupBuilder, LinkBuilder, ReferenceBuilder
 
 from hdmf_zarr import ZarrIO
+from hdmf_zarr.backend import _resolve_remote_uri
 from hdmf_zarr.links_references import (
     CONVENTIONS_ATTR,
     LINKS_REFERENCES_ATTR,
@@ -707,3 +708,64 @@ class TestNWB:
         assert node_values(path, group_column) == ["/general/extracellular_ephys/shank0"] * 3
         assert node_attrs(path, "/intervals/epochs/timeseries")["_REFERENCE_FIELDS"] == ["timeseries"]
         self.check_read(path)
+
+
+class TestRemoteUri:
+    """A link held by a remote store may not leave the bucket/container, or the host for HTTP, of that store."""
+
+    base = "s3://bucket/data/file2.zarr"
+
+    @pytest.mark.parametrize(
+        "uri, expected",
+        [
+            ("../file1.zarr", "s3://bucket/data/file1.zarr"),
+            ("s3://bucket/other/file1.zarr", "s3://bucket/other/file1.zarr"),
+        ],
+    )
+    def test_allowed(self, uri, expected):
+        assert _resolve_remote_uri(self.base, uri) == expected
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "s3://other/file1.zarr",
+            "s3://bucket/../other/file1.zarr",
+            "https://bucket/file1.zarr",
+            "file:///data/file1.zarr",
+            "../../../other/file1.zarr",
+            "/data/file1.zarr",
+        ],
+    )
+    def test_refused(self, uri):
+        with pytest.raises(ValueError):
+            _resolve_remote_uri(self.base, uri)
+
+    def test_query_is_kept(self):
+        assert _resolve_remote_uri("https://host/file2.zarr?sig=1", "../file1.zarr") == (
+            "https://host/file1.zarr?sig=1"
+        )
+
+
+def test_registrations_of_other_conventions_are_kept(tmp_path):
+    """Other registrations are kept next to those ZarrIO writes, on the node and through a rewrite."""
+    other = {"uuid": "00000000-0000-0000-0000-000000000000", "name": "other"}
+    target = GroupBuilder("target", attributes={"x": 1})
+    holder = GroupBuilder(
+        "holder",
+        groups={"target": target},
+        datasets={"data": DatasetBuilder("data", [1, 2])},
+        links={"link": LinkBuilder(target, "link")},
+        attributes={"ref": target, CONVENTIONS_ATTR: [other]},
+    )
+    first, second = str(tmp_path / "first.zarr"), str(tmp_path / "second.zarr")
+    with ZarrIO(first, mode="w") as io:
+        io.write_builder(GroupBuilder("root", groups={"holder": holder}))
+    with ZarrIO(first, mode="r") as io:
+        builder = io.read_builder()
+        assert builder["holder"].attributes[CONVENTIONS_ATTR] == [other]
+        with ZarrIO(second, mode="w") as export_io:
+            export_io.write_builder(builder, export_source=io.source)
+    for path in (first, second):
+        attrs = dict(zarr.open_group(path, mode="r")["holder"].attrs)
+        assert other in attrs[CONVENTIONS_ATTR]
+        assert declares(attrs, LINKS_REFERENCES_CONVENTION) and declares(attrs, REF_CONVENTION)

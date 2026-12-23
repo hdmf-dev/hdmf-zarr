@@ -323,7 +323,8 @@ The main differences are:
 * Paths are relative to the Group or Dataset that holds them, as the ``ref`` convention requires. A file can then
   be opened from a subpath, or placed inside a larger store.
 * A target in another store has a ``uri`` in place of ``source``.
-* A Group or Dataset that uses the convention registers it in its ``zarr_conventions`` attribute.
+* A Group or Dataset that uses the convention registers it in its ``zarr_conventions`` attribute. Registrations of
+  other conventions are kept.
 
 The proposal had three steps: read both layouts, write the convention behind an option, and then write the
 convention by default. :py:class:`~hdmf_zarr.backend.ZarrIO` takes all three at once and has no option to write

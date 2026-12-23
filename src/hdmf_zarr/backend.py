@@ -37,6 +37,7 @@ from .links_references import (
     LINKS_REFERENCES_CONVENTION,
     REF_CONVENTION,
     add_conventions,
+    without_conventions,
     declares,
     get_links_references,
     get_ref_object,
@@ -970,6 +971,8 @@ class ZarrIO(HDMFIO):
         obj, attributes = getargs("obj", "attributes", kwargs)
 
         for key, value in attributes.items():
+            if key == CONVENTIONS_ATTR:
+                continue  # merged with the registrations already on the node below
             # Case 1: list, set, tuple type attributes
             if isinstance(value, (set, list, tuple)) or (isinstance(value, np.ndarray) and np.ndim(value) != 0):
                 # Convert to tuple for writing (e.g., numpy arrays are not JSON serializable)
@@ -1022,6 +1025,11 @@ class ZarrIO(HDMFIO):
                     except:  # noqa: E722
                         msg = str(e) + "key=" + key + " type=" + str(type(value)) + "  data=" + str(value)
                         raise TypeError(msg) from e
+
+        # Keep the registrations of other conventions that the builder names, next to those already on the node
+        others = without_conventions(attributes.get(CONVENTIONS_ATTR), LINKS_REFERENCES_CONVENTION, REF_CONVENTION)
+        if others:
+            self.__register_conventions(obj, *others)
 
     def __get_path(self, builder):
         """Get the path to the builder.
@@ -1303,7 +1311,8 @@ class ZarrIO(HDMFIO):
         updated = add_conventions(registered, *conventions)
         if updated != list(registered or []):
             obj.attrs[CONVENTIONS_ATTR] = updated
-        self.__links_references_used = True
+        if any(convention in (LINKS_REFERENCES_CONVENTION, REF_CONVENTION) for convention in conventions):
+            self.__links_references_used = True
 
     def __mark_reference_array(self, dset, ref_field_names=None):
         """
@@ -2420,6 +2429,13 @@ class ZarrIO(HDMFIO):
         attrs = dict(zarr_obj.attrs)
         uses_links_references = declares(attrs, LINKS_REFERENCES_CONVENTION)
         for k, v in attrs.items():
+            if k == CONVENTIONS_ATTR:
+                # The registrations of the conventions that ZarrIO implements describe how the node is stored,
+                # and are written again as needed. The registrations of other conventions are kept.
+                others = without_conventions(v, LINKS_REFERENCES_CONVENTION, REF_CONVENTION)
+                if others:
+                    ret[k] = others
+                continue
             if k in self.__reserve_attribute:
                 continue
             if k == LINKS_REFERENCES_ATTR and uses_links_references:

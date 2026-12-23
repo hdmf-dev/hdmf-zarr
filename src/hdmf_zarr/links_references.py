@@ -71,6 +71,20 @@ def add_conventions(registered, *conventions):
     return result
 
 
+def without_conventions(registered, *conventions):
+    """
+    Return the entries of a ``zarr_conventions`` list that do not register any of *conventions*.
+
+    :param registered: The value of ``zarr_conventions``
+    :param conventions: The registrations to leave out
+    """
+    return [
+        entry
+        for entry in registered or ()
+        if not any(declares({CONVENTIONS_ATTR: [entry]}, convention) for convention in conventions)
+    ]
+
+
 def get_links_references(attrs):
     """
     Return the ``links_references`` attribute of a node, or None when the node does not use the convention.
