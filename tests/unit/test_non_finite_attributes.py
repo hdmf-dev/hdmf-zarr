@@ -209,6 +209,17 @@ class TestZarrIONonFiniteAttributes(TestCase):
         self.assertEqual(read.attributes[CONVENTIONS_ATTR], [other])
         self.assertEqual(read.attributes["gain"], float("inf"))
 
+    def test_conventions_already_on_the_node_are_kept(self):
+        """Writing attributes that name a convention keeps the registrations the node already has."""
+        first = {"uuid": "00000000-0000-0000-0000-000000000000", "name": "first"}
+        second = {"uuid": "00000000-0000-0000-0000-000000000001", "name": "second"}
+        with ZarrIO(self.store_path, mode="w") as io:
+            io.open()
+            io._file.attrs[CONVENTIONS_ATTR] = [first]
+            io.write_attributes(io._file, {CONVENTIONS_ATTR: [second], "gain": float("inf")})
+        stored = _load_strict(os.path.join(self.store_path, "zarr.json"))["attributes"]
+        self.assertEqual(stored[CONVENTIONS_ATTR], [first, second, NON_FINITE_ATTRIBUTES_CONVENTION])
+
     def test_attributes_added_to_a_registered_node_are_encoded(self):
         """Once a node registers the convention, a string written to it later is escaped as well."""
         with ZarrIO(self.store_path, mode="w") as io:

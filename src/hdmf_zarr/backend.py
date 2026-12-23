@@ -996,9 +996,10 @@ class ZarrIO(HDMFIO):
                         raise TypeError(msg) from e
 
         # Register the convention, keeping any other conventions the node or the builder names
-        conventions = attributes.get(non_finite_attributes.CONVENTIONS_ATTR)
-        if conventions is None:
-            conventions = obj.attrs.get(non_finite_attributes.CONVENTIONS_ATTR, [])
+        conventions = list(obj.attrs.get(non_finite_attributes.CONVENTIONS_ATTR, []))
+        for convention in attributes.get(non_finite_attributes.CONVENTIONS_ATTR) or []:
+            if convention not in conventions:
+                conventions.append(convention)
         conventions = non_finite_attributes.without_registration(conventions)
         if encode_non_finite:
             conventions.append(dict(non_finite_attributes.NON_FINITE_ATTRIBUTES_CONVENTION))
