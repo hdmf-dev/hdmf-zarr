@@ -5,11 +5,17 @@
 ### Changed
 - `ZarrIO` and `NWBZarrIO` now write links and object references with the [Links and Object References Zarr convention](https://github.com/hdmf-dev/zarr-links-references), which VirtualiZarr also writes for virtual copies of HDF5 files. Paths are stored relative to the Group or Dataset that holds them. Files in the hdmf-zarr 0.14 layout are still read, and exporting one writes the convention. hdmf-zarr 0.14 cannot read the links and references of files written with the convention. @bendichter [#427](https://github.com/hdmf-dev/hdmf-zarr/pull/427)
 
-### Fixed
-- Fixed `ZarrV2IO` not reading pickled datasets with `allow_pickle=True` on numcodecs 0.15.2, 0.16.6 and 0.17.1. @h-mayorquin [#414](https://github.com/hdmf-dev/hdmf-zarr/pull/414)
-
 ### Docs
 - Added a proposal to the storage specification for storing links and object references with the [Links and Object References Zarr convention](https://github.com/hdmf-dev/zarr-links-references). Nothing changes in how `ZarrIO` reads or writes. @bendichter [#425](https://github.com/hdmf-dev/hdmf-zarr/pull/425)
+
+## 0.14.1 (December 17, 2026)
+
+### Fixed
+- Fixed `ZarrV2IO` not reading pickled datasets with `allow_pickle=True` on numcodecs 0.15.2, 0.16.6 and 0.17.1. @h-mayorquin [#414](https://github.com/hdmf-dev/hdmf-zarr/pull/414)
+- Fixed `ZarrV2IO` failing with "Found bad link" on a ragged column that zarr v3 cannot parse, such as the pickled `timeseries` column of a trials table. @h-mayorquin [#415](https://github.com/hdmf-dev/hdmf-zarr/pull/415)
+- Fixed reading cached specs stored as an array of one string instead of a scalar string. Some HDF5 NWB files cache their specs this way, and a Zarr store made from such a file without rewriting it, e.g., by virtualizing it, keeps the shape. `ZarrSpecReader` now unpacks these, as `H5SpecReader` in HDMF does. @bendichter [#418](https://github.com/hdmf-dev/hdmf-zarr/pull/418)
+- Fixed `r-`, `r+`, and `a` using stale consolidated metadata instead of current store contents and cached namespaces, including legacy `ZarrV2IO` reads in `r-` mode. Namespace loaders now accept `use_consolidated=False` to force the same fresh view. @dhairyajangir [#426](https://github.com/hdmf-dev/hdmf-zarr/pull/426)
+- Fixed resolving a link to another store (e.g., `source: "../other.nwb.zarr"`) when reading from a remote store, which previously resolved inside the current store. Remote link sources must now be relative paths that stay within the current bucket/container (or host for HTTP); other sources raise a `ValueError`. @cboulay [#413](https://github.com/hdmf-dev/hdmf-zarr/pull/413)
 
 ## 0.14.0 (September 22, 2026)
 

@@ -161,6 +161,45 @@ def _unwrap_ref(val):
     return val
 
 
+def _resolve_remote_source(root, source):
+    """Resolve the relative *source* of a link against the remote store URL *root*.
+
+    *source* comes from the file being read, and the target is opened with the reader's
+    ``storage_options``, so only relative sources that stay within the scheme and first
+    path segment of *root* (the bucket/container, or the host for HTTP) are allowed.
+    A query string on *root* (e.g., a signed URL) is re-attached to the target.
+    """
+    root, sep, query = root.partition("?")
+    root = root.rstrip("/")
+    if source in ("", "."):
+        return root + sep + query
+    if "://" in source or source.startswith("/"):
+        raise ValueError(f"A link to another store must be a relative path: {source!r}")
+    scheme, _, rest = root.partition("://")
+    target = posixpath.normpath(posixpath.join(rest, source))
+    top = rest.split("/")[0]
+    if target.startswith("..") or target.split("/")[0] != top:
+        raise ValueError(f"A link may not leave {top!r}: {source!r}")
+    return f"{scheme}://{target}" + sep + query
+
+
+def _resolve_remote_uri(root, uri):
+    """Resolve the ``uri`` of a convention link held by the remote store at URL *root*.
+
+    The same limits as in :func:`_resolve_remote_source` apply, except that an absolute URL is also accepted
+    when it has the scheme and first path segment (bucket/container, or host for HTTP) of *root*.
+    """
+    if "://" not in uri:
+        return _resolve_remote_source(root, uri)
+    scheme, _, rest = root.partition("?")[0].partition("://")
+    uri_scheme, _, uri_rest = uri.partition("://")
+    top = rest.split("/")[0]
+    target = posixpath.normpath(uri_rest.partition("?")[0])
+    if uri_scheme != scheme or target.split("/")[0] != top:
+        raise ValueError(f"A link may not leave {scheme}://{top}: {uri!r}")
+    return uri
+
+
 class ZarrIO(HDMFIO):
     #: Whether this backend reads Zarr v2 files. False for the Zarr v3 ``ZarrIO``;
     #: ``ZarrV2IO`` sets it to True so the v2 read-error hint is not raised against itself.
@@ -398,13 +437,24 @@ class ZarrIO(HDMFIO):
             "default": None,
         },
         {"name": "namespaces", "type": list, "doc": "the namespaces to load", "default": None},
+        {
+            "name": "use_consolidated",
+            "type": bool,
+            "doc": (
+                "whether to prefer consolidated metadata when opening path; False forces an unconsolidated read. "
+                "Ignored when file is provided"
+            ),
+            "default": True,
+        },
         returns=(
             "dict mapping the names of the loaded namespaces to a dict mapping included namespace names and "
             "the included data types"
         ),
         rtype=dict,
     )
-    def load_namespaces(cls, namespace_catalog, path, file, storage_options, namespaces=None) -> dict:
+    def load_namespaces(
+        cls, namespace_catalog, path, file, storage_options, namespaces=None, use_consolidated=True
+    ) -> dict:
         """
         Load cached namespaces from a file.
         """
@@ -414,7 +464,10 @@ class ZarrIO(HDMFIO):
         if path is not None:
             store = cls._resolve_store(path, storage_options)
             try:
-                f = cls._open_for_namespaces(store)
+                open_namespaces = (
+                    cls._open_for_namespaces if use_consolidated else cls._open_for_namespaces_unconsolidated
+                )
+                f = open_namespaces(store)
                 return cls._load_namespaces(namespace_catalog, namespaces, f)
             except Exception as e:
                 # Opening a Zarr v2 file with the Zarr v3 backend, or reading its cached
@@ -432,6 +485,11 @@ class ZarrIO(HDMFIO):
         Subclasses may override to add backend-specific fallbacks.
         """
         return zarr.open(store, mode="r")
+
+    @classmethod
+    def _open_for_namespaces_unconsolidated(cls, store):
+        """Hook: open *store* for namespace loading without consolidated metadata."""
+        return zarr.open(store, mode="r", use_consolidated=False)
 
     @docval(
         {
@@ -794,7 +852,7 @@ class ZarrIO(HDMFIO):
     def _open_file(self, store, mode, storage_options=None):
         """Open a zarr file without consolidated metadata."""
         store = self._resolve_store(store, storage_options)
-        return zarr.open(store=store, mode=mode)
+        return zarr.open(store=store, mode=mode, use_consolidated=False)
 
     def _open_file_consolidated(self, store, mode, storage_options=None):
         """
@@ -1029,7 +1087,7 @@ class ZarrIO(HDMFIO):
             target_zarr_obj = self.__file
             if object_path is not None:
                 try:
-                    target_zarr_obj = target_zarr_obj[object_path]
+                    target_zarr_obj = self._open_ref_target(target_zarr_obj, object_path)
                 except Exception:
                     raise ValueError("Found bad link to object %s in file %s" % (object_path, self.source))
             return target_name, target_zarr_obj
@@ -1054,10 +1112,7 @@ class ZarrIO(HDMFIO):
             else:
                 source_file = self._resolve_ref_source(source_file)
         else:
-            # get rid of extra "/" and "./" in the path root and source_file
-            root_path = str(self.path).rstrip("/")
-            source_path = str(source_file).lstrip(".")
-            source_file = root_path + source_path
+            source_file = _resolve_remote_source(str(self.path), source_file)
 
         target_zarr_obj = self._open_file_consolidated(
             store=source_file,
@@ -1066,7 +1121,7 @@ class ZarrIO(HDMFIO):
         )
         if object_path is not None:
             try:
-                target_zarr_obj = target_zarr_obj[object_path]
+                target_zarr_obj = self._open_ref_target(target_zarr_obj, object_path)
             except Exception:
                 raise ValueError("Found bad link to object %s in file %s" % (object_path, source_file))
         # Return the create path
@@ -1098,7 +1153,11 @@ class ZarrIO(HDMFIO):
             root = self.__open_store_root(holder_store, holder.store)
         else:
             path = resolve_path("/", node)
-            location = resolve_uri(str(uri), self.__store_location(holder_store))
+            base = self.__store_location(holder_store)
+            if "://" in base and not base.startswith("file://"):
+                location = _resolve_remote_uri(base, str(uri))
+            else:
+                location = resolve_uri(str(uri), base)
             try:
                 root = self._open_file_consolidated(
                     store=location,
@@ -1112,7 +1171,7 @@ class ZarrIO(HDMFIO):
         target_zarr_obj = root
         if path != "/":
             try:
-                target_zarr_obj = root[path.lstrip("/")]
+                target_zarr_obj = self._open_ref_target(root, path.lstrip("/"))
             except Exception as e:
                 raise ValueError("Found bad link to object %s in file %s" % (path, location)) from e
         return target_name, target_zarr_obj
@@ -1141,6 +1200,13 @@ class ZarrIO(HDMFIO):
         if isinstance(target_zarr_obj, Group):
             return self.__read_group(target_zarr_obj, target_name)
         return self.__read_dataset(target_zarr_obj, target_name)
+
+    def _open_ref_target(self, root, object_path):
+        """Open the target *object_path* of a reference inside the group *root*.
+
+        Hook for subclasses that cannot open every target through zarr, such as :class:`ZarrV2IO`.
+        """
+        return root[object_path]
 
     def _create_ref(self, ref_object, ref_link_source=None):
         """
@@ -2232,6 +2298,9 @@ class ZarrIO(HDMFIO):
         parent.set_link(link_builder)
 
     def __read_dataset(self, zarr_obj, name):
+        if isinstance(zarr_obj, DatasetBuilder):
+            # A reference target that ZarrV2IO decoded itself because zarr cannot open it
+            return zarr_obj
         ret = self.__get_built(zarr_obj)
         if ret is not None:
             return ret

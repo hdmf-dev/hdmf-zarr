@@ -10,6 +10,7 @@ supported — files written by this codebase are always zarr v3.
 import json
 import os
 import pickle
+import posixpath
 import warnings
 
 import numpy as np
@@ -302,6 +303,7 @@ class ZarrV2IO(ZarrIO):
             )
         kwargs["mode"] = mode
         self.__skipped_entries = []
+        self.__v2_builders = dict()
         super().__init__(**kwargs)
 
     @property
@@ -328,14 +330,17 @@ class ZarrV2IO(ZarrIO):
     @docval(*get_docval(ZarrIO.load_namespaces))
     def load_namespaces(cls, **kwargs):
         """Load cached namespaces, refusing any cached spec that declares the pickle codec."""
-        namespace_catalog, path, file, storage_options, namespaces = popargs(
-            "namespace_catalog", "path", "file", "storage_options", "namespaces", kwargs
+        namespace_catalog, path, file, storage_options, namespaces, use_consolidated = popargs(
+            "namespace_catalog", "path", "file", "storage_options", "namespaces", "use_consolidated", kwargs
         )
         if path is not None and file is not None:
             raise ValueError("Only one of 'path' and 'file' must be provided.")
         if path is not None:
             store = cls._resolve_store(path, storage_options)
-            f = cls._open_for_namespaces(store)
+            open_namespaces = (
+                cls._open_for_namespaces if use_consolidated else cls._open_for_namespaces_unconsolidated
+            )
+            f = open_namespaces(store)
         else:
             f = file
         return cls._load_namespaces(namespace_catalog, namespaces, f)
@@ -353,16 +358,6 @@ class ZarrV2IO(ZarrIO):
                 return True
             except Exception:
                 return False
-
-    def _open_file(self, store, mode, storage_options=None):
-        store = self._resolve_store(store, storage_options)
-        try:
-            return zarr.open(store=store, mode=mode)
-        except Exception:
-            # zarr v3 fails to parse some v2 constructs (e.g. an object-dtype array
-            # with an int fill_value in the consolidated block). The failing type is
-            # not a stable API, so retry the more permissive non-consolidated open.
-            return zarr.open(store=store, mode=mode, use_consolidated=False)
 
     def _open_file_consolidated(self, store, mode, storage_options=None):
         if mode == "r-":
@@ -642,6 +637,19 @@ class ZarrV2IO(ZarrIO):
             _enforce_opened_array_pickle_policy(target_zarr_obj, self.allow_pickle)
         return target_name, target_zarr_obj
 
+    def _open_ref_target(self, root, object_path):
+        """Open a reference target, decoding it with :meth:`_read_v2_dataset` when zarr v3 cannot parse it.
+
+        This is the fallback :meth:`_iter_children` uses, so a reference to an array such as a pickled
+        column of references resolves to the same builder the group read produces.
+        """
+        dataset_key = posixpath.join(root.path, object_path.lstrip("/"))
+        zarray_bytes = _read_store_bytes(root.store, f"{dataset_key}/.zarray")
+        if zarray_bytes is not None and not self._v2_array_metadata_supported_by_zarr(json.loads(zarray_bytes)):
+            group_path, name = posixpath.split(dataset_key)
+            return self._read_v2_dataset(root.store, group_path, name)
+        return super()._open_ref_target(root, object_path)
+
     # ----- group iteration with v2 chunk fallback -----
 
     def _iter_children(self, zarr_obj):
@@ -769,6 +777,11 @@ class ZarrV2IO(ZarrIO):
         :rtype: DatasetBuilder
         """
         dataset_key = f"{group_path}/{name}" if group_path else name
+        # The same array can be reached from its group and from a reference to it, such as the
+        # target of a VectorIndex, and both must get the same builder.
+        built_key = os.path.join(get_store_path(store), dataset_key)
+        if built_key in self.__v2_builders:
+            return self.__v2_builders[built_key]
 
         zarray_bytes = _read_store_bytes(store, f"{dataset_key}/.zarray")
         if zarray_bytes is None:
@@ -822,6 +835,7 @@ class ZarrV2IO(ZarrIO):
         else:
             builder.location = "/"
         self._written_builders.set_written(builder)
+        self.__v2_builders[built_key] = builder
         return builder
 
     # ----- write/export are unsupported -----
