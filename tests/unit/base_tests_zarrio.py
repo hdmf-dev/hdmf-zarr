@@ -14,6 +14,7 @@ import zarr
 from zarr.codecs import BloscCodec, TransposeCodec
 from hdmf_zarr.backend import ZarrIO
 from hdmf_zarr.utils import ZarrDataIO, ZarrReference
+from hdmf_zarr.links_references import LINKS_REFERENCES_CONVENTION, REF_CONVENTION, declares
 from tests.unit.helpers.utils import Baz, BazData, BazBucket, get_baz_buildmanager
 
 from hdmf.spec.namespace import NamespaceCatalog
@@ -423,10 +424,10 @@ class BaseTestZarrWriter(BaseZarrWriterTestCase):
                 baz_name = "baz%d" % i
                 self.assertIn(baz_name, read_container.bazs)
                 expected_path = "/bazs/" + baz_name
-                # References are stored as plain path strings
+                # References are stored as plain path strings relative to the array
                 raw_ref = reader._file["baz_data"][i]
                 raw_ref = str(raw_ref) if not isinstance(raw_ref, str) else raw_ref
-                self.assertEqual(raw_ref, expected_path)
+                self.assertEqual(raw_ref, "../bazs/" + baz_name)
                 # Also test using the low-level reference functions
                 zarr_ref = ZarrReference(source=".", path=expected_path)
                 self.assertEqual(zarr_ref.source, ".")
@@ -785,15 +786,9 @@ class BaseTestZarrWriteUnit(BaseZarrWriterTestCase):
         tempIO.open()
         attr = {"attr1": dataset_1}
         tempIO.write_attributes(obj=tempIO._file, attributes=attr)
-        expected_value = {
-            "attr1": {
-                "_REFERENCE": {
-                    "source": ".",
-                    "path": "/dataset_1",
-                },
-            }
-        }
-        self.assertDictEqual(tempIO._file.attrs.asdict(), expected_value)
+        attrs = tempIO._file.attrs.asdict()
+        self.assertEqual(attrs["attr1"], {"ref": {"node": "dataset_1"}})
+        self.assertTrue(declares(attrs, REF_CONVENTION))
         tempIO.close()
 
     def test_write_attributes_write_reference_to_referencebuilder(self):
@@ -804,15 +799,9 @@ class BaseTestZarrWriteUnit(BaseZarrWriterTestCase):
         tempIO.open()
         attr = {"attr1": ref1}
         tempIO.write_attributes(obj=tempIO._file, attributes=attr)
-        expected_value = {
-            "attr1": {
-                "_REFERENCE": {
-                    "source": ".",
-                    "path": "/dataset_1",
-                },
-            }
-        }
-        self.assertDictEqual(tempIO._file.attrs.asdict(), expected_value)
+        attrs = tempIO._file.attrs.asdict()
+        self.assertEqual(attrs["attr1"], {"ref": {"node": "dataset_1"}})
+        self.assertTrue(declares(attrs, REF_CONVENTION))
         tempIO.close()
 
     ##########################################
@@ -1061,13 +1050,10 @@ class BaseTestZarrWriteUnit(BaseZarrWriterTestCase):
         softlink = DatasetBuilder("test_softlink", tempIO._file["test_dataset"], attributes={})
         tempIO.write_dataset(tempIO._file, builder=softlink)
         tempf = zarr.open(store=self.store_path, mode="r")
-        expected_link = {
-            "name": "test_softlink",
-            "path": "/test_dataset",
-            "source": ".",
-        }
-        self.assertEqual(len(tempf.attrs["_LINKS"]), 1)
-        self.assertDictEqual(tempf.attrs["_LINKS"][0], expected_link)
+        attrs = tempf.attrs.asdict()
+        self.assertEqual(attrs["links_references"], {"links": {"test_softlink": {"ref": {"node": "test_dataset"}}}})
+        self.assertTrue(declares(attrs, LINKS_REFERENCES_CONVENTION))
+        self.assertTrue(declares(attrs, REF_CONVENTION))
         tempIO.close()
 
     def test_copy_zarr_dataset_input(self):
@@ -1102,13 +1088,10 @@ class BaseTestZarrWriteUnit(BaseZarrWriterTestCase):
             ),
         )
         tempf = zarr.open(self.store_path, mode="r")
-        expected_link = {
-            "name": "test_softlink",
-            "path": "/test_dataset",
-            "source": ".",
-        }
-        self.assertEqual(len(tempf.attrs["_LINKS"]), 1)
-        self.assertDictEqual(tempf.attrs["_LINKS"][0], expected_link)
+        attrs = tempf.attrs.asdict()
+        self.assertEqual(attrs["links_references"], {"links": {"test_softlink": {"ref": {"node": "test_dataset"}}}})
+        self.assertTrue(declares(attrs, LINKS_REFERENCES_CONVENTION))
+        self.assertTrue(declares(attrs, REF_CONVENTION))
         tempIO.close()
 
     def test_copy_dataset_zarrdataio_input(self):
@@ -1515,12 +1498,7 @@ class BaseTestExportZarrToZarr(BaseZarrWriterTestCase):
             read_foofile2 = read_io.read()
 
             # check the raw zarr attribute reference
-            expected_attr_reference = {
-                "_REFERENCE": {
-                    "path": "/buckets/bucket1/foo_holder/foo1",
-                    "source": ".",
-                },
-            }
+            expected_attr_reference = {"ref": {"node": "buckets/bucket1/foo_holder/foo1"}}
             self.assertEqual(read_io._file.attrs["foo_ref_attr"], expected_attr_reference)
 
             # make sure the attribute reference resolves to the container within the same file
