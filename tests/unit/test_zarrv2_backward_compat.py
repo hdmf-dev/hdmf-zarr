@@ -22,6 +22,7 @@ the generation script), run the script in a temporary venv with zarr v2::
 
 import json
 import os
+import pickle
 import shutil
 import tempfile
 import unittest
@@ -30,6 +31,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import zarr
 from zarr.storage import LocalStore
 
 from pynwb import get_manager
@@ -44,6 +46,26 @@ _V2_FILE = os.path.join(_HELPERS, "nwb_zarrv2_test.nwb.zarr")
 _V2_EXPECTATIONS = os.path.join(_HELPERS, "nwb_zarrv2_expected.json")
 
 _HAS_V2_FILE = os.path.exists(_V2_FILE) and os.path.exists(_V2_EXPECTATIONS)
+
+
+class TestV2ConsolidatedMetadata(unittest.TestCase):
+    def test_read_without_consolidated_metadata(self):
+        import zarr
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "stale.zarr")
+            root = zarr.open_group(path, mode="w", zarr_format=2)
+            root.create_array("original", data=np.arange(3.0))
+            zarr.consolidate_metadata(root.store)
+            root = zarr.open_group(path, mode="a", use_consolidated=False)
+            root.create_array("appended", data=np.arange(3.0) + 100)
+
+            with ZarrV2IO(path, mode="r") as io:
+                self.assertCountEqual(io._file.array_keys(), ["original"])
+
+            with ZarrV2IO(path, mode="r-") as io:
+                self.assertCountEqual(io._file.array_keys(), ["original", "appended"])
+                np.testing.assert_array_equal(io._file["appended"][:], np.arange(3.0) + 100)
 
 
 class TestZarrV2FileDetection(unittest.TestCase):
@@ -272,6 +294,69 @@ class TestV2ObjectChunkDecoding(unittest.TestCase):
                         )
 
 
+class TestV2ReferenceToUndecodableArray(unittest.TestCase):
+    """A reference to an array that zarr v3 cannot parse resolves through the v2 store fallback."""
+
+    def test_ragged_column_stored_with_pickle(self):
+        """The index of a ragged column refers to the column, so reading the index resolves that reference.
+
+        hdmf-zarr 0.13 pickled object columns, such as the `timeseries` column of a trials table, and zarr v3
+        cannot parse a pickled array.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            table = zarr.open_group(tmpdir, mode="w", zarr_format=2)
+            table.attrs.update(
+                colnames=["col"],
+                description="a table",
+                namespace="hdmf-common",
+                neurodata_type="DynamicTable",
+                object_id="table",
+            )
+            ids = table.create_array("id", data=np.array([0, 1]))
+            ids.attrs.update(
+                namespace="hdmf-common", neurodata_type="ElementIdentifiers", object_id="id", zarr_dtype="int64"
+            )
+            index = table.create_array("col_index", data=np.array([2, 3], dtype="u1"))
+            index.attrs.update(
+                description="index of col",
+                namespace="hdmf-common",
+                neurodata_type="VectorIndex",
+                object_id="col_index",
+                target={"zarr_dtype": "object", "value": {"source": ".", "path": "/col"}},
+                zarr_dtype="uint8",
+            )
+            # zarr v3 cannot write the pickle codec, so the column is written by hand
+            column = os.path.join(tmpdir, "col")
+            os.makedirs(column)
+            metadata = {
+                "zarr_format": 2,
+                "shape": [3],
+                "chunks": [3],
+                "dtype": "|O",
+                "compressor": None,
+                "filters": [{"id": "pickle", "protocol": 5}],
+                "fill_value": 0,
+                "order": "C",
+            }
+            attrs = {
+                "description": "a ragged column",
+                "namespace": "hdmf-common",
+                "neurodata_type": "VectorData",
+                "object_id": "col",
+                "zarr_dtype": "str",
+            }
+            for name, content in ((".zarray", metadata), (".zattrs", attrs)):
+                with open(os.path.join(column, name), "w") as f:
+                    json.dump(content, f)
+            with open(os.path.join(column, "0"), "wb") as f:
+                f.write(pickle.dumps(np.array(["a", "b", "c"], dtype=object)))
+
+            with ZarrV2IO(tmpdir, mode="r", manager=get_manager(), allow_pickle=True) as io:
+                table = io.read()
+                self.assertEqual(table["col"][0], ["a", "b"])
+                self.assertEqual(table["col"][1], ["c"])
+
+
 @unittest.skipIf(not _HAS_V2_FILE, "v2 test file not generated — run generate_nwb_zarrv2.py first")
 class TestV2BackwardCompat(unittest.TestCase):
     """Read a zarr v2 NWB file and verify metadata and data integrity."""
@@ -294,6 +379,13 @@ class TestV2BackwardCompat(unittest.TestCase):
         with NWBZarrV2IO(_V2_FILE, mode="r") as io:
             with self.assertRaisesRegex(UnsafePickleCodecError, "electrodes/group.*allow_pickle=True"):
                 io.read()
+
+    def test_read_without_consolidated_metadata(self):
+        with NWBZarrV2IO(_V2_FILE, mode="r-", allow_pickle=True) as io:
+            nwbfile = io.read()
+            self.assertEqual(nwbfile.identifier, self.expected["identifier"])
+            series = nwbfile.acquisition[self.expected["ephys_name"]]
+            np.testing.assert_array_equal(series.data[:], self.expected["ephys_data"])
 
     # ---- scalar / string metadata ----
 
