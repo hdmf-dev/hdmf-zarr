@@ -747,7 +747,7 @@ class BaseTestZarrWriteUnit(BaseZarrWriterTestCase):
         from hdmf_zarr.non_finite_attributes import NON_FINITE_ATTRIBUTES_UUID
 
         registration = {"uuid": NON_FINITE_ATTRIBUTES_UUID, "name": "non-finite-attributes"}
-        other = {"uuid": "d89b30cf-ed8c-43d5-9a16-b492f0cd8786", "name": "ref"}
+        other = {"uuid": "00000000-0000-0000-0000-000000000000", "name": "other"}
         encoded = {
             "nan": "NaN",
             "inf": "Infinity",
