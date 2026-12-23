@@ -1,5 +1,10 @@
 # HDMF-ZARR Changelog
 
+## Upcoming
+
+### Docs
+- Added a proposal to the storage specification for storing links and object references with the [Links and Object References Zarr convention](https://github.com/hdmf-dev/zarr-links-references). Nothing changes in how `ZarrIO` reads or writes. @bendichter [#425](https://github.com/hdmf-dev/hdmf-zarr/pull/425)
+
 ## 0.14.1 (December 17, 2026)
 
 ### Fixed
