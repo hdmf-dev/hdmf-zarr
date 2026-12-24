@@ -1,5 +1,10 @@
 # HDMF-ZARR Changelog
 
+## Upcoming
+
+### Added
+- Added tests that links and references keep working after files are moved. @Konseptt [#430](https://github.com/hdmf-dev/hdmf-zarr/pull/430)
+
 ## 0.14.1 (December 17, 2026)
 
 ### Fixed
