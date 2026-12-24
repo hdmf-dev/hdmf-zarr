@@ -20,6 +20,7 @@ from tests.unit.base_tests_zarrio import (
 )
 from zarr.storage import LocalStore
 from tests.unit.helpers.utils import Baz, BazData, BazBucket, get_baz_buildmanager, get_foo_buildmanager
+from tests.unit.helpers.utils import Foo, FooBucket, FooFile
 
 import zarr
 import numpy as np
@@ -861,6 +862,74 @@ class TestExportThroughSymlinkedPath(TestCase):
         with ZarrIO(self.export_path, mode="r") as io:
             read_builder = io.read_builder()
             self.assertListEqual(list(read_builder["my_data"].data[:]), [0, 1, 2, 3, 4])
+
+
+#########################################
+#  Links after moving the files
+#########################################
+class TestLinksAfterMove(TestCase):
+    """
+    Test that links and references still work after the files are moved together.
+
+    The files are written with paths relative to one working directory. After the move, they are
+    read with absolute and relative paths from different working directories.
+    """
+
+    def setUp(self):
+        self.temp_dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+        # change back to the original directory before the current one is removed
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.temp_dir)
+
+        # file 1 contains a link and a reference to its own objects
+        foo1 = Foo("foo1", [1, 2, 3, 4, 5], "I am foo1", 17, 3.14)
+        file1 = FooFile(buckets=[FooBucket("bucket1", [foo1])], foofile_data=foo1.my_data, foo_ref_attr=foo1)
+        source_path = os.path.join("source", "file1.zarr")
+        with ZarrIO(source_path, manager=get_foo_buildmanager(), mode="w") as io:
+            io.write(file1)
+
+        # file 2, in a subdirectory, contains links to a group and a dataset in file 1
+        manager = get_foo_buildmanager()
+        with ZarrIO(source_path, manager=manager, mode="r") as read_io:
+            read_foo1 = read_io.read().buckets["bucket1"].foos["foo1"]
+            file2 = FooFile(foo_link=read_foo1, foofile_data=read_foo1.my_data)
+            with ZarrIO(os.path.join("source", "sub", "file2.zarr"), manager=manager, mode="w") as write_io:
+                write_io.write(file2)
+
+        self.moved_dir = os.path.join(self.temp_dir, "target", "moved")
+        shutil.move("source", self.moved_dir)
+
+    def check_links(self, moved_dir):
+        """Read both files from the given path to the moved directory."""
+        file1_path = os.path.join(self.moved_dir, "file1.zarr")
+
+        with ZarrIO(os.path.join(moved_dir, "file1.zarr"), manager=get_foo_buildmanager(), mode="r") as io:
+            file1 = io.read()
+            self.assertIs(file1.foo_ref_attr, file1.buckets["bucket1"].foos["foo1"])
+            self.assertListEqual(list(file1.foofile_data[:]), [1, 2, 3, 4, 5])
+
+        with ZarrIO(os.path.join(moved_dir, "sub", "file2.zarr"), manager=get_foo_buildmanager(), mode="r") as io:
+            file2 = io.read()
+            self.assertEqual(file2.foo_link.container_source, file1_path)
+            self.assertListEqual(list(file2.foo_link.my_data[:]), [1, 2, 3, 4, 5])
+            self.assertEqual(str(file2.foofile_data.store.root), file1_path)
+            self.assertListEqual(list(file2.foofile_data[:]), [1, 2, 3, 4, 5])
+
+    def test_absolute_path(self):
+        self.check_links(self.moved_dir)
+
+    def test_relative_path_from_original_directory(self):
+        self.check_links(os.path.join("target", "moved"))
+
+    def test_relative_path_from_moved_directory(self):
+        os.chdir(self.moved_dir)
+        self.check_links(".")
+
+    def test_relative_path_from_other_directory(self):
+        os.mkdir("other")
+        os.chdir("other")
+        self.check_links(os.path.join("..", "target", "moved"))
 
 
 class TestNonUTF8BytesDataset(TestCase):
